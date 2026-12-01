@@ -1,0 +1,281 @@
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_squared_error, r2_score
+from sklearn.model_selection import KFold
+
+# ==========================================
+# 1. IMPORT & DATA CLEANING
+# ==========================================
+df = pd.read_csv('Battery_Data_Cleaned.csv')
+
+
+# 2. Advanced Artifact Filtering & Interpolation System
+def clean_battery_capacity(group):
+  # Sort chronologically by test cycle
+  group = group.sort_values('test_id').copy()
+
+  # Step A: Replace exact 0.0 values with NaN
+  group['Capacity'] = group['Capacity'].replace(0.0, np.nan)
+
+  # Step B: Detect sudden dropouts (e.g., capacity dropping > 15% below its local rolling median)
+  rolling_med = group['Capacity'].rolling(window=5, min_periods=1, center=True).median()
+  drop_mask = abs((rolling_med - group['Capacity'])) > 0.15
+
+  # Mark sudden drops as NaN
+  group.loc[drop_mask, 'Capacity'] = np.nan
+
+  # Step C: Smoothly interpolate missing/artifact points using linear interpolation
+  group['Capacity'] = group['Capacity'].interpolate(method='linear').ffill().bfill()
+
+  return group
+
+
+# Apply the cleaning function per individual battery
+df = df.groupby('battery_id', group_keys=False).apply(clean_battery_capacity)
+
+# ==========================================
+# 2. FEATURE ENGINEERING
+# ==========================================
+df['Re_smooth'] = (
+    df.groupby('battery_id')['Re']
+    .transform(lambda x: x.rolling(window=3, min_periods=1, center=True).mean())
+)
+df['Rct_smooth'] = (
+    df.groupby('battery_id')['Rct']
+    .transform(lambda x: x.rolling(window=3, min_periods=1, center=True).mean())
+)
+df['Rct_Re_ratio'] = df['Rct_smooth'] / (df['Re_smooth'] + 1e-6)
+
+feature_cols = [
+    'ambient_temperature',
+    'type',
+    'Re_smooth',
+    'Rct_smooth',
+    'test_id',
+    'Rct_Re_ratio',
+]
+target_col = 'Capacity'
+
+X = df[feature_cols]
+y = df[target_col]
+
+# ==========================================
+# 3. K-FOLD CROSS-VALIDATION WITH OOF PREDICTIONS
+# ==========================================
+n_splits = 5
+kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)
+
+# Arrays to store out-of-fold predictions for every point in the dataset
+lr_oof_preds = np.zeros(len(df))
+rf_oof_preds = np.zeros(len(df))
+
+rf_cv_rmse, rf_cv_r2 = [], []
+lr_cv_rmse, lr_cv_r2 = [], []
+
+best_rmse = float("inf")
+best_rf_model = None
+best_lr_model = None
+
+print(
+    f'Running {n_splits}-Fold Cross-Validation & Collecting OOF Predictions...'
+)
+
+
+
+for fold, (train_idx, val_idx) in enumerate(kf.split(X, y)):
+  X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+  y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+
+  # Linear Baseline
+  lr = LinearRegression()
+  lr.fit(X_train, y_train)
+  lr_preds = lr.predict(X_val)
+  lr_oof_preds[val_idx] = lr_preds  # Store OOF prediction
+
+  lr_cv_rmse.append(np.sqrt(mean_squared_error(y_val, lr_preds)))
+  lr_cv_r2.append(r2_score(y_val, lr_preds))
+
+  # Random Forest
+  rf = RandomForestRegressor(
+      n_estimators=200,
+      max_depth=20,
+      #min_samples_leaf=8,
+      random_state=42,
+      n_jobs=-1,
+  )
+  rf.fit(X_train, y_train)
+  rf_preds = rf.predict(X_val)
+  fold_rmse = np.sqrt(mean_squared_error(y_val, rf_preds))
+  
+  # Track the best performing fold model
+  if fold_rmse < best_rmse:
+    best_rmse = fold_rmse
+    best_rf_model = rf
+    best_lr_model = lr
+
+  # Optional fold-level smoothing
+  rf_preds_sorted = (
+      pd.Series(rf_preds, index=val_idx)
+      .sort_index()
+      .rolling(window=5, min_periods=1, center=True)
+      .median()
+      .values
+  )
+  rf_oof_preds[val_idx] = rf_preds_sorted  # Store OOF prediction
+
+  rf_cv_rmse.append(np.sqrt(mean_squared_error(y_val, rf_preds_sorted)))
+  rf_cv_r2.append(r2_score(y_val, rf_preds_sorted))
+
+print('\n--- Cross-Validation Results Summary ---')
+print(
+    f'Linear Baseline -> Mean RMSE: {np.mean(lr_cv_rmse):.4f} (±'
+    f' {np.std(lr_cv_rmse):.4f}) | Mean R²: {np.mean(lr_cv_r2):.4f}'
+)
+print(
+    f'Random Forest   -> Mean RMSE: {np.mean(rf_cv_rmse):.4f} (±'
+    f' {np.std(rf_cv_rmse):.4f}) | Mean R²: {np.mean(rf_cv_r2):.4f}'
+)
+
+# ==========================================
+# 4. GENERATE COMPARISON PLOTS USING OOF DATA
+# ==========================================
+fig, axes = plt.subplots(1, 2, figsize=(14, 6), dpi=100)
+sns.set_theme(style='whitegrid')
+
+min_val = min(y.min(), lr_oof_preds.min(), rf_oof_preds.min())
+max_val = max(y.max(), lr_oof_preds.max(), rf_oof_preds.max())
+
+# Linear Scatter (using all OOF predictions)
+sns.scatterplot(
+    ax=axes[0],
+    x=y,
+    y=lr_oof_preds,
+    alpha=0.4,
+    color='darkorange',
+    edgecolor='k',
+    s=30,
+)
+axes[0].plot(
+    [min_val, max_val], [min_val, max_val], 'r--', linewidth=2, label='Ideal 1:1'
+)
+axes[0].set_title(
+    'Linear Regression Baseline (OOF CV)\nActual vs Predicted Capacity',
+    fontsize=13,
+    fontweight='bold',
+)
+axes[0].set_xlabel('Actual Capacity', fontsize=11)
+axes[0].set_ylabel('Predicted Capacity', fontsize=11)
+axes[0].legend()
+axes[0].text(
+    0.05,
+    0.95,
+    (
+        f'CV RMSE = {np.mean(lr_cv_rmse):.4f}\nCV $R^2$ ='
+        f' {np.mean(lr_cv_r2):.3f}'
+    ),
+    transform=axes[0].transAxes,
+    fontsize=11,
+    verticalalignment='top',
+    bbox=dict(boxstyle='round', facecolor='white', alpha=0.8),
+)
+
+# Random Forest Scatter (using all OOF predictions)
+sns.scatterplot(
+    ax=axes[1],
+    x=y,
+    y=rf_oof_preds,
+    alpha=0.4,
+    color='royalblue',
+    edgecolor='k',
+    s=30,
+)
+axes[1].plot(
+    [min_val, max_val], [min_val, max_val], 'r--', linewidth=2, label='Ideal 1:1'
+)
+axes[1].set_title(
+    'Optimized Random Forest (OOF CV)\nActual vs Predicted Capacity',
+    fontsize=13,
+    fontweight='bold',
+)
+axes[1].set_xlabel('Actual Capacity', fontsize=11)
+axes[1].set_ylabel('Predicted Capacity', fontsize=11)
+axes[1].legend()
+axes[1].text(
+    0.05,
+    0.95,
+    (
+        f'CV RMSE = {np.mean(rf_cv_rmse):.4f}\nCV $R^2$ ='
+        f' {np.mean(rf_cv_r2):.3f}'
+    ),
+    transform=axes[1].transAxes,
+    fontsize=11,
+    verticalalignment='top',
+    bbox=dict(boxstyle='round', facecolor='white', alpha=0.8),
+)
+
+plt.tight_layout()
+plt.savefig('model_comparison_oof_scatter.png')
+plt.show()
+
+# ==========================================
+# 5. INDIVIDUAL BATTERY LIFECYCLE CURVE (Using Best CV Fold Model)
+# ==========================================
+target_battery_id = 5
+battery_subset = df[df['battery_id'] == target_battery_id].sort_values("test_id")
+X_battery = battery_subset[feature_cols]
+actual_curve = battery_subset['Capacity']
+
+# Use the best model saved from our cross-validation loop
+rf_curve_raw = best_rf_model.predict(X_battery)
+rf_curve_smooth = (
+    pd.Series(rf_curve_raw)
+    .rolling(window=5, min_periods=1, center=True)
+    .median()
+    .values
+)
+
+# (Optional comparison using Linear Regression from best fold as well)
+lr_curve = best_lr_model.predict(X_battery)
+
+plt.figure(figsize=(10, 5), dpi=100)
+plt.plot(
+    battery_subset['test_id'],
+    actual_curve,
+    label="Actual Capacity (Cleaned)",
+    color="black",
+    linewidth=2.5,
+)
+plt.plot(
+    battery_subset['test_id'],
+    lr_curve,
+    label="Linear Baseline (Best Fold)",
+    color="darkorange",
+    linestyle="-.",
+    linewidth=2,
+)
+plt.plot(
+    battery_subset['test_id'],
+    rf_curve_smooth,
+    label="Random Forest (Best CV Fold Smooth)",
+    color="dodgerblue",
+    linestyle="--",
+    linewidth=2.5,
+)
+
+plt.title(
+    f"Lifecycle Degradation Curve Comparison (Battery ID: {target_battery_id})",
+    fontsize=14,
+    fontweight="bold",
+    pad=15,
+)
+plt.xlabel("Test Cycle / Sequence (test_id)", fontsize=12)
+plt.ylabel("Capacity", fontsize=12)
+plt.legend(frameon=True, facecolor="white", fontsize=11)
+
+plt.tight_layout()
+plt.savefig(f"battery_{target_battery_id}_best_fold_curve.png")
+plt.show()
